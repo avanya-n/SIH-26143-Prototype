@@ -1,0 +1,17 @@
+
+torch
+torchvision
+numpy
+pandas
+Pillow
+opencv-python
+matplotlib
+scikit-learn
+rasterio
+streamlit
+streamlit-folium
+folium
+plotly
+requests
+geopandas
+shapely
