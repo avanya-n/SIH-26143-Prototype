@@ -13,13 +13,16 @@ __pycache__/
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 secrets.json
 *.pem
 
-# Large satellite imagery
+# Large satellite imagery & downloads
 *.tif
 *.tiff
 *.jp2
+results/satellite/*.zip
+results/satellite/*.zip.part
 
 # Raw and processed datasets
 data/raw/
