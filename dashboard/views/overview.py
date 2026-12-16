@@ -13,7 +13,7 @@ from dashboard.components.charts import (
     render_vessel_activity_chart,
 )
 from dashboard.styles.theme import render_empty_state, render_kpi_card
-from utils.map_utils import build_surveillance_map
+from utils.map_utils import build_surveillance_map, resolve_basemap_name
 
 
 def render_overview(
@@ -100,15 +100,22 @@ def render_overview(
 
     # 2. Interactive Satellite Map Preview
     st.markdown("### Interactive Marine Surveillance Map")
+    active_basemap = resolve_basemap_name(st.session_state.get("basemap"))
     surveillance_map = build_surveillance_map(
         spills_df=spills_df,
         vessels_df=vessels_df,
         correlations_df=corr_df,
         spill_polygons_geojson=spill_geojson,
         satellite_scenes=scenes,
-        default_basemap=st.session_state.get("basemap", "Satellite Imagery (Sentinel-2 Cloudless)"),
+        default_basemap=active_basemap,
     )
-    st_folium(surveillance_map, width=None, height=500, returned_objects=[])
+    st_folium(
+        surveillance_map,
+        width=None,
+        height=500,
+        returned_objects=[],
+        key=f"overview_map_{active_basemap}_{len(spills_df)}_{len(vessels_df)}_{len(corr_df)}_{len(scenes)}",
+    )
 
     st.divider()
 

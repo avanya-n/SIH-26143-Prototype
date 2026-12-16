@@ -17,7 +17,7 @@ def render_model_performance() -> None:
     if not checkpoints:
         render_empty_state("No Model Checkpoints Found", "No `.pth` weight files exist in `checkpoints/`.")
     else:
-        st.dataframe(pd.DataFrame(checkpoints), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(checkpoints), width="stretch", hide_index=True, alt="Saved PyTorch U-Net checkpoint inventory")
 
     st.divider()
     st.markdown("### Documented Held-Out Test Set Evaluation")
@@ -56,7 +56,7 @@ def render_model_performance() -> None:
     )
     fig.update_traces(texttemplate="%{text:.2f}%", textposition="outside")
     fig.update_layout(yaxis_range=[0, 105], showlegend=False)
-    st.plotly_chart(style_plotly_figure(fig, height=340), use_container_width=True)
+    st.plotly_chart(style_plotly_figure(fig, height=340), width="stretch", alt="Held-out test dataset evaluation metrics showing 78.58% Dice and 64.72% IoU")
 
     st.divider()
     st.markdown("### Confusion Matrix & Training/Validation Loss Curves")
@@ -74,7 +74,7 @@ def render_model_performance() -> None:
 
     if eval_log_path.exists():
         hist_df = pd.read_csv(eval_log_path)
-        st.dataframe(hist_df, use_container_width=True, hide_index=True)
+        st.dataframe(hist_df, width="stretch", hide_index=True, alt="Training and validation loss history")
     else:
         render_empty_state(
             "Training & Validation Loss Log Unavailable",

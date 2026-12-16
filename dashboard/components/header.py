@@ -49,4 +49,4 @@ def render_top_header(
 
     with col_btn:
         st.markdown("<div style='height:18px'></div>", unsafe_allow_html=True)
-        return st.button("🔄 Refresh", use_container_width=True, key=f"refresh_btn_{page_title}")
+        return st.button("Refresh", icon=":material/refresh:", width="stretch", key=f"refresh_btn_{page_title}")

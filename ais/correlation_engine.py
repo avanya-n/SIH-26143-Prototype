@@ -28,42 +28,44 @@ TIME_WEIGHT = 0.30
 
 
 def haversine(lat1, lon1, lat2, lon2):
-    """Calculate distance between two geographical points."""
+    """Calculate great-circle geodesic distance in km between two WGS84 points."""
 
     earth_radius = 6371.0
 
-    lat1 = math.radians(lat1)
-    lat2 = math.radians(lat2)
+    phi1 = math.radians(float(lat1))
+    phi2 = math.radians(float(lat2))
 
-    delta_lat = math.radians(lat2 - lat1)
-    delta_lon = math.radians(lon2 - lon1)
+    delta_lat = math.radians(float(lat2) - float(lat1))
+    delta_lon = math.radians(float(lon2) - float(lon1))
 
     a = (
         math.sin(delta_lat / 2) ** 2
-        + math.cos(lat1)
-        * math.cos(lat2)
+        + math.cos(phi1)
+        * math.cos(phi2)
         * math.sin(delta_lon / 2) ** 2
     )
+    a = min(1.0, max(0.0, a))
 
-    return 2 * earth_radius * math.asin(math.sqrt(a))
+    return 2.0 * earth_radius * math.asin(math.sqrt(a))
 
 
-def calculate_score(distance_km, time_difference_hours):
+def calculate_score(
+    distance_km,
+    time_difference_hours,
+    max_distance_km=MAX_DISTANCE_KM,
+    max_time_hours=MAX_TIME_HOURS,
+):
+    """Compute a normalized 0-100 correlation score from spatial and temporal proximity."""
+    dist_limit = max(float(max_distance_km), 1e-6)
+    time_limit = max(float(max_time_hours), 1e-6)
 
-    distance_score = max(
-        0,
-        1 - distance_km / MAX_DISTANCE_KM
-    )
-
-    time_score = max(
-        0,
-        1 - time_difference_hours / MAX_TIME_HOURS
-    )
+    distance_score = max(0.0, min(1.0, 1.0 - float(distance_km) / dist_limit))
+    time_score = max(0.0, min(1.0, 1.0 - float(time_difference_hours) / time_limit))
 
     final_score = (
         DISTANCE_WEIGHT * distance_score
         + TIME_WEIGHT * time_score
-    ) * 100
+    ) * 100.0
 
     return round(final_score, 2)
 

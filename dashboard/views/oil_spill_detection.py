@@ -11,6 +11,7 @@ from services.inference_service import (
 )
 from utils.config import DEFAULT_THRESHOLD, SATELLITE_DIR
 from utils.data_loader import get_available_visual_outputs, get_checkpoint_inventory
+from utils.session_sync import sync_threshold_from, update_active_spills
 
 
 def render_oil_spill_detection() -> None:
@@ -29,12 +30,15 @@ def render_oil_spill_detection() -> None:
         default_idx = ckpt_names.index("best_unet_old.pth") if "best_unet_old.pth" in ckpt_names else 0
         selected_ckpt = c1.selectbox("U-Net Checkpoint", ckpt_names, index=default_idx)
         model_path = Path(next(c["path"] for c in checkpoints if c["name"] == selected_ckpt))
+        st.session_state["detection_threshold_slider"] = float(st.session_state.get("unet_threshold", DEFAULT_THRESHOLD))
         threshold = c2.slider(
             "Segmentation Probability Threshold",
             min_value=0.30,
             max_value=0.95,
-            value=float(st.session_state.get("unet_threshold", DEFAULT_THRESHOLD)),
             step=0.05,
+            key="detection_threshold_slider",
+            on_change=sync_threshold_from,
+            args=("detection_threshold_slider",),
         )
         st.caption(
             "Preserves `models/unet.py` (3-channel RGB -> 256x256 -> binary mask). "
@@ -55,7 +59,7 @@ def render_oil_spill_detection() -> None:
         rgb_file = u1.file_uploader("Satellite RGB Image (Required)", type=["png", "jpg", "jpeg"], key="unet_rgb_up")
         tif_file = u2.file_uploader("Matching GeoTIFF for Georeferencing (Optional)", type=["tif", "tiff"], key="unet_tif_up")
 
-        if rgb_file is not None and st.button("🧠 Run U-Net Oil Spill Detection", type="primary"):
+        if rgb_file is not None and st.button("🧠 Run U-Net Oil Spill Detection", type="primary", key="run_unet_upload_btn"):
             try:
                 with st.spinner("Running PyTorch U-Net inference and geospatial extraction..."):
                     result = run_geospatial_inference(
@@ -68,8 +72,11 @@ def render_oil_spill_detection() -> None:
                     )
                 st.session_state["last_inference_result"] = result
                 if result["georeferenced"] and not result["dataframe"].empty:
-                    st.session_state["live_spills_override"] = result["dataframe"]
-                    st.session_state["live_geojson_override"] = result["geojson"]
+                    update_active_spills(
+                        result["dataframe"],
+                        result["geojson"],
+                        source_label=f"U-Net Inference ({rgb_file.name})",
+                    )
                 st.success(
                     f"Inference completed at {result['processing_time']} | "
                     f"Detected {result['region_count']} region(s) ({result['spill_pixels']} spill pixels)."
@@ -86,13 +93,13 @@ def render_oil_spill_detection() -> None:
             m4.metric("Georeferenced", "Yes (EPSG:4326)" if res["georeferenced"] else "Pixel-Space Only")
 
             v1, v2, v3 = st.columns(3)
-            v1.image(res["image"], caption="Original Input Image", use_container_width=True)
-            v2.image((res["mask"] * 255).astype("uint8"), caption=f"U-Net Binary Mask (thr={res['threshold']})", use_container_width=True)
-            v3.image(res["overlay"], caption="Spill Boundary Overlay (Red)", use_container_width=True)
+            v1.image(res["image"], caption="Original Input Image", alt="Original uploaded satellite input image", width="stretch")
+            v2.image((res["mask"] * 255).astype("uint8"), caption=f"U-Net Binary Mask (thr={res['threshold']})", alt="Binary oil spill segmentation mask", width="stretch")
+            v3.image(res["overlay"], caption="Spill Boundary Overlay (Red)", alt="Predicted oil spill boundary overlay", width="stretch")
 
             if not res["dataframe"].empty:
                 st.markdown("#### Extracted Spill Regions")
-                st.dataframe(res["dataframe"], use_container_width=True, hide_index=True)
+                st.dataframe(res["dataframe"], width="stretch", hide_index=True, alt="Extracted oil spill regions and coordinates")
                 if res.get("csv_path"):
                     st.caption(f"Saved coordinate CSV: `{res['csv_path']}` | GeoJSON: `{res['geojson_path']}`")
             else:
@@ -108,7 +115,7 @@ def render_oil_spill_detection() -> None:
             st.caption(f"Found {len(local_tifs)} local GeoTIFF(s) in `results/satellite/`.")
         s1_vv = st.file_uploader("Upload Sentinel-1 VV GeoTIFF", type=["tif", "tiff"], key="s1_vv_up")
         s1_vh = st.file_uploader("Upload Sentinel-1 VH GeoTIFF", type=["tif", "tiff"], key="s1_vh_up")
-        if s1_vv and s1_vh and st.button("🛰️ Process Dual-Pol Sentinel-1 & Run U-Net", type="primary"):
+        if s1_vv and s1_vh and st.button("🛰️ Process Dual-Pol Sentinel-1 & Run U-Net", type="primary", key="run_unet_s1_btn"):
             try:
                 with tempfile.TemporaryDirectory() as tmpdir:
                     vv_p = Path(tmpdir) / s1_vv.name
@@ -125,8 +132,11 @@ def render_oil_spill_detection() -> None:
                         )
                 st.session_state["last_inference_result"] = res_s1
                 if not res_s1["dataframe"].empty:
-                    st.session_state["live_spills_override"] = res_s1["dataframe"]
-                    st.session_state["live_geojson_override"] = res_s1["geojson"]
+                    update_active_spills(
+                        res_s1["dataframe"],
+                        res_s1["geojson"],
+                        source_label=f"Sentinel-1 Dual-Pol ({vv_p.stem})",
+                    )
                 st.success(f"Sentinel-1 U-Net inference completed ({res_s1['region_count']} region(s)).")
             except Exception as exc:
                 st.error(f"Sentinel-1 inference failed: {exc}")
@@ -144,7 +154,7 @@ def render_oil_spill_detection() -> None:
             path = visuals.get(key)
             if path and path.exists():
                 any_found = True
-                st.image(str(path), caption=f"{label} ({path.name})", use_container_width=True)
+                st.image(str(path), caption=f"{label} ({path.name})", alt=f"{label} visualization", width="stretch")
         if not any_found:
             render_empty_state(
                 "No Saved Visual Outputs Available",

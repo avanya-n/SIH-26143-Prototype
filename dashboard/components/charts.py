@@ -46,7 +46,7 @@ def render_spill_trends_chart(spills_df: pd.DataFrame) -> None:
             title="Detected Spill Regions by Area",
             color_discrete_sequence=[PALETTE["teal"]],
         )
-    st.plotly_chart(style_plotly_figure(fig), use_container_width=True)
+    st.plotly_chart(style_plotly_figure(fig), width="stretch", alt="Oil spill detection events by timestamp or region")
 
 
 def render_vessel_activity_chart(vessels_df: pd.DataFrame) -> None:
@@ -71,7 +71,7 @@ def render_vessel_activity_chart(vessels_df: pd.DataFrame) -> None:
         labels={"Speed_knots": "Speed Over Ground (knots)"},
         color_discrete_sequence=[PALETTE["cyan"]],
     )
-    st.plotly_chart(style_plotly_figure(fig), use_container_width=True)
+    st.plotly_chart(style_plotly_figure(fig), width="stretch", alt="Histogram of AIS vessel speeds over ground")
 
 
 def render_severity_distribution_chart(spills_df: pd.DataFrame) -> None:
@@ -95,7 +95,7 @@ def render_severity_distribution_chart(spills_df: pd.DataFrame) -> None:
         color="Severity",
         color_discrete_map=color_map,
     )
-    st.plotly_chart(style_plotly_figure(fig), use_container_width=True)
+    st.plotly_chart(style_plotly_figure(fig), width="stretch", alt="Oil spill severity classification breakdown")
 
 
 def render_confidence_distribution_chart(spills_df: pd.DataFrame) -> None:
@@ -122,7 +122,7 @@ def render_confidence_distribution_chart(spills_df: pd.DataFrame) -> None:
         color_continuous_scale="Teal",
     )
     fig.update_layout(yaxis_range=[0, 105])
-    st.plotly_chart(style_plotly_figure(fig), use_container_width=True)
+    st.plotly_chart(style_plotly_figure(fig), width="stretch", alt="Mean U-Net confidence score per detected spill region")
 
 
 def render_ais_correlation_chart(correlations_df: pd.DataFrame) -> None:
@@ -145,7 +145,7 @@ def render_ais_correlation_chart(correlations_df: pd.DataFrame) -> None:
         color_continuous_scale="Tealgrn",
     )
     fig.update_layout(yaxis_range=[0, 105])
-    st.plotly_chart(style_plotly_figure(fig), use_container_width=True)
+    st.plotly_chart(style_plotly_figure(fig), width="stretch", alt="Top AIS vessel candidates ranked by spatial-temporal correlation score")
 
 
 def render_satellite_history_chart(scenes: List[Dict]) -> None:
@@ -168,4 +168,4 @@ def render_satellite_history_chart(scenes: List[Dict]) -> None:
         title="Retrieved Sentinel-1 Acquisition History",
         color_discrete_sequence=[PALETTE["teal"], PALETTE["cyan"], "#60A5FA"],
     )
-    st.plotly_chart(style_plotly_figure(fig), use_container_width=True)
+    st.plotly_chart(style_plotly_figure(fig), width="stretch", alt="Sentinel-1 satellite acquisitions over time")

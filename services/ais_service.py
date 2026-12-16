@@ -15,12 +15,16 @@ the service is scheduled for shutdown on December 31, 2026.
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from datetime import datetime, timedelta, timezone
 import io
+import math
+from typing import Dict, List, Optional, Tuple
+
 import pandas as pd
 import requests
+from shapely.geometry import shape
 
+from ais.correlation_engine import haversine
 from utils.config import AIS_SAMPLE_FILE, get_secret
 
 DIGITRAFFIC_LOCATIONS_URL = "https://meri.digitraffic.fi/api/ais/v1/locations"
@@ -89,42 +93,250 @@ def _standardize_ais_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def load_sample_ais() -> AISResult:
-    """Load the repository's simulated sample AIS CSV cleanly."""
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if not AIS_SAMPLE_FILE.exists():
-        return AISResult(
-            df=pd.DataFrame(),
-            status="Data Unavailable",
-            is_live=False,
-            source_name="Sample AIS CSV",
-            retrieved_at=now_iso,
-            message=f"Sample AIS file not found at {AIS_SAMPLE_FILE}",
-        )
+def parse_utc_timestamp(value) -> pd.Timestamp:
+    """
+    Normalize any timestamp (ISO string with/without Z, naive datetime,
+    tz-aware datetime, pd.Timestamp, or numeric epoch s/ms) to a
+    timezone-aware UTC pd.Timestamp (or pd.NaT if invalid).
+    """
+    if value is None:
+        return pd.NaT
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or text.lower() in {"unavailable", "n/a", "na", "none", "null", "nan"}:
+            return pd.NaT
+        val = text
+    elif isinstance(value, (int, float)):
+        if math.isnan(float(value)):
+            return pd.NaT
+        num = float(value)
+        unit = "ms" if abs(num) > 1e11 else "s"
+        return pd.to_datetime(num, unit=unit, utc=True, errors="coerce")
+    else:
+        val = value
 
     try:
-        df = pd.read_csv(AIS_SAMPLE_FILE)
-        df = _standardize_ais_columns(df)
-        df["Data_Source"] = "Simulated Sample (sample_ais.csv)"
-        df["Is_Live"] = False
-        return AISResult(
-            df=df,
-            status="Sample Data (Simulated)",
-            is_live=False,
-            source_name="data/ais/sample_ais.csv",
-            retrieved_at=now_iso,
-            attribution="Local demonstration dataset (simulated vessel records).",
-            message=f"Loaded {len(df)} simulated vessel records.",
+        ts = pd.to_datetime(val, utc=True, errors="coerce")
+    except Exception:
+        return pd.NaT
+
+    if pd.isna(ts):
+        return pd.NaT
+    if isinstance(ts, pd.Timestamp):
+        if ts.tzinfo is None:
+            return ts.tz_localize("UTC")
+        return ts.tz_convert("UTC")
+    return pd.NaT
+
+
+def _extract_anchors_from_context(
+    spills_df: Optional[pd.DataFrame] = None,
+    spill_geojson: Optional[dict] = None,
+    satellite_scenes: Optional[List[Dict]] = None,
+    reference_time: Optional[str] = None,
+) -> Tuple[List[Tuple[float, float]], pd.Timestamp, str]:
+    """
+    Determine anchor coordinates [(lat, lon), ...] and UTC reference timestamp
+    from active spill coordinates, GeoJSON polygons, or Sentinel-1 footprints.
+    """
+    anchors: List[Tuple[float, float]] = []
+    ref_ts = parse_utc_timestamp(reference_time)
+
+    if spills_df is not None and not spills_df.empty:
+        if "Latitude" in spills_df.columns and "Longitude" in spills_df.columns:
+            valid = spills_df.dropna(subset=["Latitude", "Longitude"])
+            for _, row in valid.head(3).iterrows():
+                try:
+                    lat_v = float(row["Latitude"])
+                    lon_v = float(row["Longitude"])
+                    if -90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0:
+                        anchors.append((lat_v, lon_v))
+                except (TypeError, ValueError):
+                    continue
+        if pd.isna(ref_ts) and "Detection_Time" in spills_df.columns:
+            for dt_val in spills_df["Detection_Time"].dropna():
+                parsed = parse_utc_timestamp(dt_val)
+                if pd.notna(parsed):
+                    ref_ts = parsed
+                    break
+
+    if not anchors and spill_geojson and spill_geojson.get("features"):
+        for feat in spill_geojson.get("features", [])[:3]:
+            geom_raw = feat.get("geometry")
+            if not geom_raw:
+                continue
+            try:
+                c = shape(geom_raw).centroid
+                anchors.append((float(c.y), float(c.x)))
+            except Exception:
+                continue
+            if pd.isna(ref_ts):
+                props = feat.get("properties") or {}
+                ref_ts = parse_utc_timestamp(props.get("Detected_UTC"))
+
+    if not anchors and satellite_scenes:
+        for scene in satellite_scenes[:2]:
+            bbox = scene.get("bbox")
+            if bbox and len(bbox) == 4:
+                c_lon = (float(bbox[0]) + float(bbox[2])) / 2.0
+                c_lat = (float(bbox[1]) + float(bbox[3])) / 2.0
+                anchors.append((c_lat, c_lon))
+            elif scene.get("geometry"):
+                try:
+                    c = shape(scene["geometry"]).centroid
+                    anchors.append((float(c.y), float(c.x)))
+                except Exception:
+                    pass
+            if pd.isna(ref_ts):
+                ref_ts = parse_utc_timestamp(scene.get("acquisition_time"))
+
+    context_source = "active spill / Sentinel-1 footprint"
+    if not anchors:
+        anchors = [(19.6910, -92.0800)]
+        context_source = "default project test region"
+
+    if pd.isna(ref_ts):
+        ref_ts = pd.Timestamp("2026-12-08T12:00:00Z")
+
+    return anchors, ref_ts, context_source
+
+
+def generate_simulated_ais(
+    anchors: List[Tuple[float, float]],
+    reference_time: Optional[pd.Timestamp] = None,
+    context_label: str = "active spill / Sentinel-1 footprint",
+) -> AISResult:
+    """
+    Generate realistic simulated AIS vessels positioned around the active spill
+    coordinates / Sentinel-1 footprint and within the default +-6-hour window.
+    """
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ref_ts = parse_utc_timestamp(reference_time)
+    if pd.isna(ref_ts):
+        ref_ts = pd.Timestamp("2026-12-08T12:00:00Z")
+
+    if not anchors:
+        anchors = [(19.6910, -92.0800)]
+
+    # Deterministic vessel templates spanning close (<2 km) to medium (17 km) distances
+    # and well inside +-6 hours around ref_ts.
+    templates = [
+        ("311000421", "MT Gulf Horizon", 0.9, 35.0, -0.25, 8.4, 128.0, "Oil Tanker", "Houston"),
+        ("249812004", "MV Oceanic Trader", 2.4, 145.0, -0.80, 11.2, 185.0, "Cargo", "Veracruz"),
+        ("538007192", "MT Coral Carrier", 4.6, 260.0, 1.45, 6.8, 242.0, "Chemical Tanker", "Coatzacoalcos"),
+        ("636019885", "MV Meridian Star", 7.8, 315.0, -2.30, 10.5, 310.0, "Bulk Carrier", "Tampico"),
+        ("352980114", "OSV Offshore Pioneer", 11.4, 80.0, 3.40, 5.2, 74.0, "Supply Vessel", "Offshore Platform"),
+        ("477319002", "MT Pacific Voyager", 14.9, 205.0, -4.15, 13.1, 196.0, "Crude Tanker", "Port Arthur"),
+        ("256410990", "MV Harbor Sentinel", 17.6, 115.0, 4.90, 7.6, 112.0, "Tanker", "Progreso"),
+        ("371845220", "SV Marine Survey", 3.3, 10.0, -1.10, 9.1, 15.0, "Research/Survey", "Coastal Survey"),
+    ]
+
+    rows = []
+    for idx, (mmsi, name, dist_km, bearing_deg, delta_hrs, sog, cog, ship_type, dest) in enumerate(templates):
+        anchor_lat, anchor_lon = anchors[idx % len(anchors)]
+        bearing_rad = math.radians(bearing_deg)
+        d_lat = (dist_km * math.cos(bearing_rad)) / 111.32
+        cos_lat = max(abs(math.cos(math.radians(anchor_lat))), 0.15)
+        d_lon = (dist_km * math.sin(bearing_rad)) / (111.32 * cos_lat)
+
+        v_lat = max(-89.9, min(89.9, anchor_lat + d_lat))
+        v_lon = ((anchor_lon + d_lon + 180.0) % 360.0) - 180.0
+        v_ts = (ref_ts + pd.Timedelta(hours=delta_hrs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        rows.append(
+            {
+                "MMSI": mmsi,
+                "Vessel_Name": name,
+                "Latitude": round(v_lat, 6),
+                "Longitude": round(v_lon, 6),
+                "Timestamp": v_ts,
+                "Speed_knots": sog,
+                "Course_degrees": cog,
+                "Ship_Type": ship_type,
+                "Destination": dest,
+                "Data_Source": "Sample Data (Simulated)",
+                "Is_Live": False,
+            }
         )
-    except Exception as exc:
-        return AISResult(
-            df=pd.DataFrame(),
-            status="Data Unavailable",
-            is_live=False,
-            source_name="Sample AIS CSV",
-            retrieved_at=now_iso,
-            message=f"Could not read sample_ais.csv: {exc}",
-        )
+
+    df = pd.DataFrame(rows)
+    center_lat, center_lon = anchors[0]
+    return AISResult(
+        df=df,
+        status="Sample Data (Simulated)",
+        is_live=False,
+        source_name="Simulated AIS Generator",
+        retrieved_at=now_iso,
+        attribution=(
+            f"Simulated demonstration AIS vessels anchored to {context_label} "
+            f"({center_lat:.4f}, {center_lon:.4f})."
+        ),
+        message=(
+            f"Generated {len(df)} simulated vessel records near "
+            f"({center_lat:.4f}, {center_lon:.4f}) within ±6h of {ref_ts.strftime('%Y-%m-%dT%H:%M:%SZ')}."
+        ),
+    )
+
+
+def load_sample_ais(
+    spills_df: Optional[pd.DataFrame] = None,
+    spill_geojson: Optional[dict] = None,
+    satellite_scenes: Optional[List[Dict]] = None,
+    reference_time: Optional[str] = None,
+) -> AISResult:
+    """
+    Load simulated sample AIS aligned with active spill coordinates / footprints.
+    Uses data/ais/sample_ais.csv when it already covers the active anchor & time
+    window; otherwise dynamically generates realistic simulated vessels centered
+    on the active spill polygons / Sentinel-1 footprint within ±6 hours.
+    """
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    anchors, ref_ts, context_label = _extract_anchors_from_context(
+        spills_df=spills_df,
+        spill_geojson=spill_geojson,
+        satellite_scenes=satellite_scenes,
+        reference_time=reference_time,
+    )
+
+    if AIS_SAMPLE_FILE.exists():
+        try:
+            df = pd.read_csv(AIS_SAMPLE_FILE)
+            df = _standardize_ais_columns(df)
+            if not df.empty:
+                # Check if at least one vessel in sample_ais.csv is within 20 km and +-6h of active anchor
+                a_lat, a_lon = anchors[0]
+                has_spatial_match = any(
+                    haversine(a_lat, a_lon, float(r["Latitude"]), float(r["Longitude"])) <= 20.0
+                    for _, r in df.iterrows()
+                )
+                parsed_ts = df["Timestamp"].apply(parse_utc_timestamp)
+                has_time_match = any(
+                    pd.notna(ts) and abs((ts - ref_ts).total_seconds()) / 3600.0 <= 6.0
+                    for ts in parsed_ts
+                )
+                if has_spatial_match and has_time_match:
+                    df["Timestamp"] = parsed_ts.apply(
+                        lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ") if pd.notna(t) else ref_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    )
+                    df["Data_Source"] = "Simulated Sample (sample_ais.csv)"
+                    df["Is_Live"] = False
+                    return AISResult(
+                        df=df,
+                        status="Sample Data (Simulated)",
+                        is_live=False,
+                        source_name="data/ais/sample_ais.csv",
+                        retrieved_at=now_iso,
+                        attribution="Local demonstration dataset (simulated vessel records).",
+                        message=f"Loaded {len(df)} simulated vessel records.",
+                    )
+        except Exception:
+            pass
+
+    return generate_simulated_ais(
+        anchors=anchors,
+        reference_time=ref_ts,
+        context_label=context_label,
+    )
 
 
 def parse_uploaded_ais_csv(file_bytes: bytes, filename: str) -> AISResult:
@@ -334,13 +546,16 @@ def fetch_barentswatch_live_ais(
                 min_lon, min_lat, max_lon, max_lat = bbox
                 if not (min_lon <= lon <= max_lon and min_lat <= lat <= max_lat):
                     continue
+            ts_raw = rec.get("msgtime") or now_iso
+            ts_parsed = parse_utc_timestamp(ts_raw)
+            ts_norm = ts_parsed.strftime("%Y-%m-%dT%H:%M:%SZ") if pd.notna(ts_parsed) else now_iso
             rows.append(
                 {
                     "MMSI": str(rec.get("mmsi", "")),
                     "Vessel_Name": (rec.get("name") or f"MMSI {rec.get('mmsi')}").strip(),
                     "Latitude": round(lat, 6),
                     "Longitude": round(lon, 6),
-                    "Timestamp": rec.get("msgtime") or now_iso,
+                    "Timestamp": ts_norm,
                     "Speed_knots": round(float(rec.get("speedOverGround") or 0.0), 2),
                     "Course_degrees": round(float(rec.get("courseOverGround") or 0.0), 1),
                     "Ship_Type": rec.get("shipType", "Unknown"),

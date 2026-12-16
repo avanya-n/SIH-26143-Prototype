@@ -25,7 +25,8 @@ from rasterio.features import shapes
 from rasterio.io import MemoryFile
 from rasterio.transform import from_bounds, xy
 from rasterio.warp import reproject, transform as reproject_coords
-from shapely.geometry import mapping, shape
+from shapely.geometry import Point, mapping, shape
+from shapely.ops import nearest_points, unary_union
 import torch
 
 from ais.correlation_engine import (
@@ -35,6 +36,7 @@ from ais.correlation_engine import (
     haversine,
 )
 from models.unet import UNet
+from services.ais_service import parse_utc_timestamp
 from utils.config import (
     ALT_MODEL_PATH,
     DEFAULT_MODEL_PATH,
@@ -123,66 +125,27 @@ def _extract_geospatial_regions_and_polygons(
     """Extract connected-component centroids and WGS84 GeoJSON polygons from a georeferenced mask."""
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
-    # Polygonize mask in source CRS, then project to WGS84 and World Cylindrical Equal Area (EPSG:6933)
-    polygon_features = []
-    poly_area_by_region: Dict[int, float] = {}
-
-    if np.any(mask > 0):
-        label_shapes = list(shapes(labels.astype(np.int32), mask=(labels > 0), transform=transform))
-        if label_shapes:
-            geoms = [shape(geom) for geom, _ in label_shapes]
-            reg_ids = [int(val) for _, val in label_shapes]
-            gdf = gpd.GeoDataFrame({"region_label": reg_ids, "geometry": geoms}, crs=crs)
-            gdf_wgs84 = gdf.to_crs("EPSG:4326")
-            try:
-                gdf_area = gdf.to_crs("EPSG:6933")
-                gdf_wgs84["area_km2"] = gdf_area.geometry.area / 1_000_000.0
-            except Exception:
-                gdf_wgs84["area_km2"] = None
-
-            for idx, row in gdf_wgs84.iterrows():
-                r_id = int(row["region_label"])
-                area_km2 = float(row["area_km2"]) if pd.notna(row["area_km2"]) else None
-                if area_km2 is not None:
-                    poly_area_by_region[r_id] = poly_area_by_region.get(r_id, 0.0) + area_km2
-
-                region_probs = prob_map[labels == r_id]
-                conf = float(np.mean(region_probs)) if region_probs.size else 0.0
-                polygon_features.append(
-                    {
-                        "type": "Feature",
-                        "properties": {
-                            "Region": r_id,
-                            "Scene": scene_name,
-                            "Confidence": round(conf, 4),
-                            "Area_km2": round(area_km2, 4) if area_km2 is not None else None,
-                            "Detected_UTC": timestamp_iso,
-                        },
-                        "geometry": mapping(row.geometry),
-                    }
-                )
-
     regions: List[Dict] = []
+    orig_label_to_region: Dict[int, int] = {}
     for i in range(1, num_labels):
         area_px = int(stats[i, cv2.CC_STAT_AREA])
         if area_px < 4:
             continue
+        reg_id = len(regions) + 1
+        orig_label_to_region[i] = reg_id
         cx, cy = centroids[i]
         lon_src, lat_src = xy(transform, int(round(cy)), int(round(cx)))
         lon_wgs, lat_wgs = reproject_coords(crs, "EPSG:4326", [lon_src], [lat_src])
 
         region_probs = prob_map[labels == i]
         mean_conf = float(np.mean(region_probs)) if region_probs.size else 0.0
-        area_km2 = poly_area_by_region.get(i)
-        severity = _classify_severity(area_km2, area_px, mean_conf)
-
         regions.append(
             {
-                "Region": len(regions) + 1,
+                "Region": reg_id,
                 "Area_pixels": area_px,
-                "Area_km2": round(area_km2, 4) if area_km2 is not None else None,
+                "Area_km2": None,
                 "Confidence": round(mean_conf, 4),
-                "Severity": severity,
+                "Severity": _classify_severity(None, area_px, mean_conf),
                 "Pixel_X": round(float(cx), 2),
                 "Pixel_Y": round(float(cy), 2),
                 "Longitude": float(lon_wgs[0]),
@@ -191,6 +154,61 @@ def _extract_geospatial_regions_and_polygons(
                 "Source_Scene": scene_name,
             }
         )
+
+    # Polygonize mask in source CRS, then project to WGS84 and World Cylindrical Equal Area (EPSG:6933)
+    polygon_features = []
+    poly_area_by_region: Dict[int, float] = {}
+
+    if orig_label_to_region and np.any(mask > 0):
+        valid_mask = np.isin(labels, list(orig_label_to_region.keys()))
+        label_shapes = list(shapes(labels.astype(np.int32), mask=valid_mask, transform=transform))
+        if label_shapes:
+            geoms = []
+            reg_ids = []
+            for geom, val in label_shapes:
+                mapped_id = orig_label_to_region.get(int(val))
+                if mapped_id is None:
+                    continue
+                geoms.append(shape(geom))
+                reg_ids.append(mapped_id)
+
+            if geoms:
+                gdf = gpd.GeoDataFrame({"region_label": reg_ids, "geometry": geoms}, crs=crs)
+                gdf = gdf.dissolve(by="region_label", as_index=False)
+                gdf_wgs84 = gdf.to_crs("EPSG:4326")
+                try:
+                    gdf_area = gdf.to_crs("EPSG:6933")
+                    gdf_wgs84["area_km2"] = gdf_area.geometry.area / 1_000_000.0
+                except Exception:
+                    gdf_wgs84["area_km2"] = None
+
+                region_by_id = {r["Region"]: r for r in regions}
+                for _, row in gdf_wgs84.iterrows():
+                    r_id = int(row["region_label"])
+                    area_km2 = float(row["area_km2"]) if pd.notna(row["area_km2"]) else None
+                    if area_km2 is not None:
+                        poly_area_by_region[r_id] = area_km2
+                    reg_rec = region_by_id.get(r_id)
+                    conf = reg_rec["Confidence"] if reg_rec else 0.0
+                    if reg_rec and area_km2 is not None:
+                        reg_rec["Area_km2"] = round(area_km2, 4)
+                        reg_rec["Severity"] = _classify_severity(
+                            area_km2, reg_rec["Area_pixels"], conf
+                        )
+                    polygon_features.append(
+                        {
+                            "type": "Feature",
+                            "properties": {
+                                "Region": r_id,
+                                "Scene": scene_name,
+                                "Confidence": conf,
+                                "Area_km2": round(area_km2, 4) if area_km2 is not None else None,
+                                "Severity": reg_rec["Severity"] if reg_rec else "Low",
+                                "Detected_UTC": timestamp_iso,
+                            },
+                            "geometry": mapping(row.geometry),
+                        }
+                    )
 
     df = pd.DataFrame(regions)
     geojson = {"type": "FeatureCollection", "features": polygon_features}
@@ -405,6 +423,64 @@ def run_sentinel1_dualpol_inference(
     )
 
 
+def _build_spill_polygon_lookup(spill_geojson: Optional[dict]) -> Dict[int, object]:
+    """Index WGS84 Shapely geometries by spill Region ID when GeoJSON polygons exist."""
+    poly_map: Dict[int, object] = {}
+    if not spill_geojson or not spill_geojson.get("features"):
+        return poly_map
+    for idx, feat in enumerate(spill_geojson.get("features", []), start=1):
+        geom_raw = feat.get("geometry")
+        if not geom_raw:
+            continue
+        try:
+            geom = shape(geom_raw)
+            if geom.is_empty:
+                continue
+            if not geom.is_valid:
+                geom = geom.buffer(0)
+            if geom.is_empty:
+                continue
+        except Exception:
+            continue
+        props = feat.get("properties") or {}
+        try:
+            raw_reg = props.get("Region", idx)
+            reg_id = int(raw_reg) if pd.notna(raw_reg) else idx
+        except (TypeError, ValueError):
+            reg_id = idx
+        if reg_id in poly_map:
+            try:
+                poly_map[reg_id] = unary_union([poly_map[reg_id], geom])
+            except Exception:
+                pass
+        else:
+            poly_map[reg_id] = geom
+    return poly_map
+
+
+def _geodesic_distance_to_spill_km(
+    s_lat: float,
+    s_lon: float,
+    v_lat: float,
+    v_lon: float,
+    spill_geom: Optional[object] = None,
+) -> float:
+    """
+    Compute true WGS84 geodesic distance (km) from vessel to spill polygon edge
+    (0.0 if inside the slick) or centroid if no polygon geometry is available.
+    """
+    if spill_geom is not None and not getattr(spill_geom, "is_empty", True):
+        try:
+            v_pt = Point(v_lon, v_lat)
+            if spill_geom.contains(v_pt) or spill_geom.touches(v_pt):
+                return 0.0
+            nearest_on_spill, _ = nearest_points(spill_geom, v_pt)
+            return haversine(float(nearest_on_spill.y), float(nearest_on_spill.x), v_lat, v_lon)
+        except Exception:
+            pass
+    return haversine(s_lat, s_lon, v_lat, v_lon)
+
+
 def run_ais_correlation(
     spills_df: pd.DataFrame,
     vessels_df: pd.DataFrame,
@@ -412,75 +488,136 @@ def run_ais_correlation(
     max_distance_km: float = MAX_DISTANCE_KM,
     max_time_hours: float = MAX_TIME_HOURS,
     is_live_ais: bool = False,
+    spill_geojson: Optional[dict] = None,
 ) -> pd.DataFrame:
     """
-    Correlate detected spill regions with AIS vessel records using the preserved
-    haversine and calculate_score functions from ais/correlation_engine.py.
+    Correlate detected spill regions/polygons with AIS vessel records using
+    WGS84 geodesic Haversine distance (km), timezone-aware UTC timestamps,
+    and normalized spatial-temporal proximity scoring (0-100%).
     """
-    if spills_df.empty or vessels_df.empty:
+    if spills_df is None or spills_df.empty or vessels_df is None or vessels_df.empty:
         return pd.DataFrame()
     if "Latitude" not in spills_df.columns or "Longitude" not in spills_df.columns:
         return pd.DataFrame()
+    if "Latitude" not in vessels_df.columns or "Longitude" not in vessels_df.columns:
+        return pd.DataFrame()
+
+    spills = spills_df.copy()
+    spills["Latitude"] = pd.to_numeric(spills["Latitude"], errors="coerce")
+    spills["Longitude"] = pd.to_numeric(spills["Longitude"], errors="coerce")
+    spills = spills.dropna(subset=["Latitude", "Longitude"])
 
     vessels = vessels_df.copy()
-    vessels["Timestamp_parsed"] = pd.to_datetime(vessels["Timestamp"], utc=True, errors="coerce")
+    vessels["Latitude"] = pd.to_numeric(vessels["Latitude"], errors="coerce")
+    vessels["Longitude"] = pd.to_numeric(vessels["Longitude"], errors="coerce")
+    vessels = vessels.dropna(subset=["Latitude", "Longitude"])
 
-    if observation_time_iso:
-        obs_ts = pd.to_datetime(observation_time_iso, utc=True, errors="coerce")
-    elif "Detection_Time" in spills_df.columns:
-        obs_ts = pd.to_datetime(spills_df["Detection_Time"].iloc[0], utc=True, errors="coerce")
-    else:
-        obs_ts = pd.NaT
+    if spills.empty or vessels.empty:
+        return pd.DataFrame()
+
+    vessels["Timestamp_parsed"] = (
+        vessels["Timestamp"].apply(parse_utc_timestamp)
+        if "Timestamp" in vessels.columns
+        else pd.Series([pd.NaT] * len(vessels), index=vessels.index)
+    )
+
+    override_ts = parse_utc_timestamp(observation_time_iso) if observation_time_iso else pd.NaT
+    default_det_ts = (
+        parse_utc_timestamp(spills["Detection_Time"].iloc[0])
+        if "Detection_Time" in spills.columns
+        else pd.NaT
+    )
+    poly_lookup = _build_spill_polygon_lookup(spill_geojson)
 
     results: List[Dict] = []
-    for _, spill in spills_df.iterrows():
-        s_lat = spill.get("Latitude")
-        s_lon = spill.get("Longitude")
-        if pd.isna(s_lat) or pd.isna(s_lon):
+    for row_num, (_, spill) in enumerate(spills.iterrows(), start=1):
+        s_lat = float(spill["Latitude"])
+        s_lon = float(spill["Longitude"])
+        if not (-90.0 <= s_lat <= 90.0 and -180.0 <= s_lon <= 180.0):
             continue
-        region_id = int(spill.get("Region", 1))
+
+        raw_reg = spill.get("Region")
+        try:
+            region_id = int(raw_reg) if pd.notna(raw_reg) else row_num
+        except (TypeError, ValueError):
+            region_id = row_num
+
+        obs_ts = override_ts
+        if pd.isna(obs_ts) and "Detection_Time" in spills.columns:
+            obs_ts = parse_utc_timestamp(spill.get("Detection_Time"))
+        if pd.isna(obs_ts):
+            obs_ts = default_det_ts
+
+        spill_geom = poly_lookup.get(region_id)
 
         for _, vessel in vessels.iterrows():
-            v_lat = vessel.get("Latitude")
-            v_lon = vessel.get("Longitude")
-            if pd.isna(v_lat) or pd.isna(v_lon):
+            v_lat = float(vessel["Latitude"])
+            v_lon = float(vessel["Longitude"])
+            if not (-90.0 <= v_lat <= 90.0 and -180.0 <= v_lon <= 180.0):
                 continue
 
-            distance = haversine(float(s_lat), float(s_lon), float(v_lat), float(v_lon))
-            if distance > max_distance_km:
+            distance = _geodesic_distance_to_spill_km(s_lat, s_lon, v_lat, v_lon, spill_geom=spill_geom)
+            if distance > float(max_distance_km):
                 continue
 
             v_ts = vessel.get("Timestamp_parsed")
             if pd.notna(obs_ts) and pd.notna(v_ts):
                 time_diff = abs((v_ts - obs_ts).total_seconds()) / 3600.0
-                if time_diff > max_time_hours:
+                if time_diff > float(max_time_hours):
                     continue
             else:
                 time_diff = 0.0
 
-            score = calculate_score(distance, time_diff)
+            score = calculate_score(
+                distance,
+                time_diff,
+                max_distance_km=max_distance_km,
+                max_time_hours=max_time_hours,
+            )
+
+            spd = vessel.get("Speed_knots", 0.0)
+            cog = vessel.get("Course_degrees", 0.0)
+            spd_val = round(float(spd), 1) if pd.notna(spd) else 0.0
+            cog_val = round(float(cog), 1) if pd.notna(cog) else 0.0
+
             results.append(
                 {
                     "Spill_Region": region_id,
-                    "Vessel_MMSI": vessel.get("MMSI", "Unknown"),
-                    "Vessel_Name": vessel.get("Vessel_Name", "Unknown"),
+                    "Vessel_MMSI": str(vessel.get("MMSI", "Unknown")),
+                    "Vessel_Name": str(vessel.get("Vessel_Name", "Unknown")),
                     "Distance_km": round(distance, 3),
                     "Time_Difference_hours": round(time_diff, 2),
-                    "Speed_knots": vessel.get("Speed_knots", 0.0),
-                    "Course_degrees": vessel.get("Course_degrees", 0.0),
+                    "Speed_knots": spd_val,
+                    "Course_degrees": cog_val,
+                    "Speed_Heading": f"{spd_val:.1f} kn / {cog_val:.0f}°",
                     "Correlation_Score": score,
-                    "Data_Type": "LIVE AIS" if is_live_ais else str(vessel.get("Data_Source", "HISTORICAL/SIMULATED")),
+                    "Data_Type": "LIVE AIS" if is_live_ais else str(vessel.get("Data_Source", "Sample Data (Simulated)")),
                 }
             )
 
     out_df = pd.DataFrame(results)
     if not out_df.empty:
-        out_df = out_df.sort_values(["Spill_Region", "Correlation_Score"], ascending=[True, False]).reset_index(
-            drop=True
-        )
+        out_df = out_df.sort_values(
+            ["Correlation_Score", "Distance_km"],
+            ascending=[False, True],
+        ).reset_index(drop=True)
         out_df["Candidate_Rank"] = (
             out_df.groupby("Spill_Region")["Correlation_Score"]
             .rank(method="first", ascending=False)
             .astype(int)
         )
+        col_order = [
+            "Candidate_Rank",
+            "Spill_Region",
+            "Vessel_Name",
+            "Vessel_MMSI",
+            "Distance_km",
+            "Time_Difference_hours",
+            "Speed_Heading",
+            "Correlation_Score",
+            "Speed_knots",
+            "Course_degrees",
+            "Data_Type",
+        ]
+        out_df = out_df[[c for c in col_order if c in out_df.columns]]
     return out_df

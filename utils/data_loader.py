@@ -8,9 +8,11 @@ files or generated outputs are missing.
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import json
+import geopandas as gpd
 import pandas as pd
+from shapely.geometry import shape
 
 from utils.config import (
     ALT_MODEL_PATH,
@@ -162,6 +164,135 @@ def load_spill_polygons_geojson() -> Optional[dict]:
     if not features:
         return None
     return {"type": "FeatureCollection", "features": features}
+
+
+def geojson_to_geodataframe(geojson_dict: Optional[dict]) -> gpd.GeoDataFrame:
+    """Convert a WGS84 GeoJSON FeatureCollection into a valid EPSG:4326 GeoDataFrame."""
+    if not geojson_dict or not geojson_dict.get("features"):
+        return gpd.GeoDataFrame(columns=["Region", "Scene", "Confidence", "Area_km2", "geometry"], crs="EPSG:4326")
+
+    rows = []
+    for idx, feat in enumerate(geojson_dict.get("features", []), start=1):
+        geom_raw = feat.get("geometry")
+        if not geom_raw:
+            continue
+        try:
+            geom = shape(geom_raw)
+        except Exception:
+            continue
+        props = dict(feat.get("properties") or {})
+        props.setdefault("Region", idx)
+        props.setdefault("Scene", "Unknown")
+        props.setdefault("Confidence", 0.0)
+        props.setdefault("Area_km2", None)
+        props["geometry"] = geom
+        rows.append(props)
+
+    if not rows:
+        return gpd.GeoDataFrame(columns=["Region", "Scene", "Confidence", "Area_km2", "geometry"], crs="EPSG:4326")
+    return gpd.GeoDataFrame(rows, crs="EPSG:4326")
+
+
+def get_fallback_spills_and_geojson() -> Tuple[pd.DataFrame, dict, gpd.GeoDataFrame]:
+    """
+    Generate a clearly labeled fallback demonstration spill dataset & WGS84
+    GeoJSON polygons when no local results/geospatial/ outputs exist yet.
+    """
+    det_time = "2026-12-08T12:00:00Z"
+    scene_name = "Sample_Sentinel1_Gulf_Demo"
+
+    sample_regions = [
+        {
+            "Region": 1,
+            "Area_pixels": 6420,
+            "Area_km2": 5.84,
+            "Confidence": 0.914,
+            "Severity": "High",
+            "Pixel_X": 142.5,
+            "Pixel_Y": 118.0,
+            "Longitude": -92.0800,
+            "Latitude": 19.6910,
+            "Detection_Time": det_time,
+            "Source_Scene": scene_name,
+            "Data_Origin": "Sample Fallback (Simulated Demo)",
+            "coords": [
+                [-92.094, 19.683],
+                [-92.075, 19.681],
+                [-92.066, 19.694],
+                [-92.078, 19.702],
+                [-92.092, 19.697],
+                [-92.094, 19.683],
+            ],
+        },
+        {
+            "Region": 2,
+            "Area_pixels": 2180,
+            "Area_km2": 1.62,
+            "Confidence": 0.826,
+            "Severity": "Medium",
+            "Pixel_X": 188.0,
+            "Pixel_Y": 96.4,
+            "Longitude": -92.0320,
+            "Latitude": 19.7260,
+            "Detection_Time": det_time,
+            "Source_Scene": scene_name,
+            "Data_Origin": "Sample Fallback (Simulated Demo)",
+            "coords": [
+                [-92.040, 19.720],
+                [-92.025, 19.719],
+                [-92.023, 19.731],
+                [-92.038, 19.733],
+                [-92.040, 19.720],
+            ],
+        },
+        {
+            "Region": 3,
+            "Area_pixels": 740,
+            "Area_km2": 0.41,
+            "Confidence": 0.772,
+            "Severity": "Low",
+            "Pixel_X": 110.2,
+            "Pixel_Y": 154.8,
+            "Longitude": -92.1180,
+            "Latitude": 19.6580,
+            "Detection_Time": det_time,
+            "Source_Scene": scene_name,
+            "Data_Origin": "Sample Fallback (Simulated Demo)",
+            "coords": [
+                [-92.124, 19.654],
+                [-92.113, 19.653],
+                [-92.112, 19.662],
+                [-92.122, 19.663],
+                [-92.124, 19.654],
+            ],
+        },
+    ]
+
+    df_rows = []
+    features = []
+    for item in sample_regions:
+        coords = item["coords"]
+        row = {k: v for k, v in item.items() if k != "coords"}
+        df_rows.append(row)
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "Region": item["Region"],
+                    "Scene": scene_name,
+                    "Confidence": item["Confidence"],
+                    "Area_km2": item["Area_km2"],
+                    "Severity": item["Severity"],
+                    "Detected_UTC": det_time,
+                },
+                "geometry": {"type": "Polygon", "coordinates": [coords]},
+            }
+        )
+
+    spills_df = pd.DataFrame(df_rows)
+    geojson = {"type": "FeatureCollection", "features": features}
+    gdf = geojson_to_geodataframe(geojson)
+    return spills_df, geojson, gdf
 
 
 def get_available_visual_outputs() -> Dict[str, Optional[Path]]:

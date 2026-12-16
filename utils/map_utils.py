@@ -1,10 +1,10 @@
 """
 Interactive Satellite Map Builder & Free Location Search for TerraWatch AI.
 
-Uses genuinely free, properly attributed open tile providers:
+Uses genuinely free, no-API-key, properly attributed open tile providers:
 - EOX Sentinel-2 Cloudless (CC BY 4.0) — default satellite basemap
 - NASA GIBS VIIRS Corrected Reflectance (NASA ESDIS attribution)
-- CartoDB DarkMatter (dark nautical/geographical map with labels)
+- Esri World Dark Gray Base & Reference (dark geographical map without API key)
 - OpenStreetMap (standard geographical map)
 """
 
@@ -30,10 +30,10 @@ BASEMAP_CONFIGS = {
         "attr": "Imagery provided by NASA GIBS / GSFC / ESDIS",
         "max_zoom": 9,
     },
-    "Dark Geographical Map (CartoDB DarkMatter)": {
-        "tiles": "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
-        "attr": "&copy; OpenStreetMap contributors &copy; CARTO",
-        "max_zoom": 18,
+    "Dark Geographical Map (Esri Dark Gray)": {
+        "tiles": "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        "attr": "Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ",
+        "max_zoom": 16,
     },
     "Standard Geographical Map (OpenStreetMap)": {
         "tiles": "OpenStreetMap",
@@ -41,6 +41,19 @@ BASEMAP_CONFIGS = {
         "max_zoom": 19,
     },
 }
+
+LEGACY_BASEMAP_ALIASES = {
+    "Dark Geographical Map (CartoDB DarkMatter)": "Dark Geographical Map (Esri Dark Gray)",
+}
+
+
+def resolve_basemap_name(name: Optional[str]) -> str:
+    """Resolve current or legacy basemap names to a valid BASEMAP_CONFIGS key."""
+    if name in BASEMAP_CONFIGS:
+        return name
+    if name in LEGACY_BASEMAP_ALIASES:
+        return LEGACY_BASEMAP_ALIASES[name]
+    return "Satellite Imagery (Sentinel-2 Cloudless)"
 
 SEVERITY_COLORS = {
     "High": ("#991b1b", "#ef4444"),
@@ -108,21 +121,28 @@ def build_surveillance_map(
     if layer_visibility:
         vis.update(layer_visibility)
 
+    default_basemap = resolve_basemap_name(default_basemap)
     map_center = center or [19.69, -92.08]
-    primary_cfg = BASEMAP_CONFIGS.get(default_basemap, BASEMAP_CONFIGS["Satellite Imagery (Sentinel-2 Cloudless)"])
+    primary_cfg = BASEMAP_CONFIGS[default_basemap]
+
+    m = folium.Map(
+        location=map_center,
+        zoom_start=zoom_start,
+        tiles=None,
+        control_scale=True,
+    )
 
     if primary_cfg["tiles"] == "OpenStreetMap":
-        m = folium.Map(location=map_center, zoom_start=zoom_start, tiles="OpenStreetMap", control_scale=True)
+        folium.TileLayer("OpenStreetMap", name=default_basemap, overlay=False, control=True).add_to(m)
     else:
-        m = folium.Map(
-            location=map_center,
-            zoom_start=zoom_start,
+        folium.TileLayer(
             tiles=primary_cfg["tiles"],
             attr=primary_cfg["attr"],
             name=default_basemap,
             max_zoom=primary_cfg["max_zoom"],
-            control_scale=True,
-        )
+            overlay=False,
+            control=True,
+        ).add_to(m)
 
     # Add remaining basemaps to LayerControl
     for name, cfg in BASEMAP_CONFIGS.items():
@@ -140,14 +160,15 @@ def build_surveillance_map(
                 control=True,
             ).add_to(m)
 
-    # Add CartoDB reference labels overlay on top of satellite imagery for Google-Satellite-like clarity
+    # Add free, no-API-key Esri World Dark Gray Reference labels overlay
     folium.TileLayer(
-        tiles="https://basemaps.cartocdn.com/dark_only_labels/{z}/{x}/{y}{r}.png",
-        attr="&copy; OpenStreetMap contributors &copy; CARTO",
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}",
+        attr="Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ",
         name="Place & Maritime Labels",
+        max_zoom=16,
         overlay=True,
         control=True,
-        show=True,
+        show=(default_basemap != "Standard Geographical Map (OpenStreetMap)"),
     ).add_to(m)
 
     Fullscreen(position="topleft").add_to(m)
@@ -251,27 +272,54 @@ def build_surveillance_map(
     # 2. Spill Boundary Polygons
     polygons_group = folium.FeatureGroup(name="Spill Boundary Polygons", show=vis["polygons"])
     if spill_polygons_geojson and spill_polygons_geojson.get("features"):
-        folium.GeoJson(
-            spill_polygons_geojson,
-            name="Spill Polygons",
-            style_function=lambda _: {
-                "fillColor": "#ef4444",
-                "color": "#fca5a5",
-                "weight": 2,
-                "fillOpacity": 0.45,
-            },
-            tooltip=folium.GeoJsonTooltip(
-                fields=["Region", "Confidence", "Area_km2"],
-                aliases=["Spill Region:", "Confidence:", "Area (km²):"],
-                localize=True,
-            ),
-        ).add_to(polygons_group)
+        sanitized_features = []
+        for idx, feat in enumerate(spill_polygons_geojson.get("features", []), start=1):
+            geom = feat.get("geometry")
+            if not geom:
+                continue
+            props = dict(feat.get("properties") or {})
+            props.setdefault("Region", idx)
+            props.setdefault("Confidence", "N/A")
+            props.setdefault("Area_km2", "N/A")
+            sanitized_features.append(
+                {
+                    "type": "Feature",
+                    "properties": props,
+                    "geometry": geom,
+                }
+            )
+            coords = geom.get("coordinates") or []
+            if geom.get("type") == "Polygon" and coords:
+                for lon_pt, lat_pt in coords[0]:
+                    bounds_points.append([float(lat_pt), float(lon_pt)])
+            elif geom.get("type") == "MultiPolygon" and coords:
+                for poly in coords:
+                    if poly:
+                        for lon_pt, lat_pt in poly[0]:
+                            bounds_points.append([float(lat_pt), float(lon_pt)])
+
+        if sanitized_features:
+            folium.GeoJson(
+                {"type": "FeatureCollection", "features": sanitized_features},
+                name="Spill Polygons",
+                style_function=lambda _: {
+                    "fillColor": "#ef4444",
+                    "color": "#fca5a5",
+                    "weight": 2,
+                    "fillOpacity": 0.45,
+                },
+                tooltip=folium.GeoJsonTooltip(
+                    fields=["Region", "Confidence", "Area_km2"],
+                    aliases=["Spill Region:", "Confidence:", "Area (km²):"],
+                    localize=True,
+                ),
+            ).add_to(polygons_group)
     polygons_group.add_to(m)
 
     # 3. Vessel / AIS Positions (clustered)
     vessels_group = folium.FeatureGroup(name="AIS Vessel Positions", show=vis["vessels"])
     if vessels_df is not None and not vessels_df.empty:
-        cluster = MarkerCluster(name="Vessels").add_to(vessels_group)
+        cluster = MarkerCluster(name="Vessels", control=False).add_to(vessels_group)
         for _, v in vessels_df.iterrows():
             lat = v.get("Latitude")
             lon = v.get("Longitude")
@@ -322,10 +370,10 @@ def build_surveillance_map(
             feature = {
                 "type": "Feature",
                 "properties": {
-                    "Scene_ID": scene.get("id", ""),
-                    "Platform": scene.get("platform", ""),
-                    "Acquisition": scene.get("acquisition_time", ""),
-                    "Polarizations": scene.get("polarizations", ""),
+                    "Scene_ID": str(scene.get("id", "Unknown")),
+                    "Platform": str(scene.get("platform", "Sentinel-1")),
+                    "Acquisition": str(scene.get("acquisition_time", "Unavailable")),
+                    "Polarizations": str(scene.get("polarizations", "Unknown")),
                 },
                 "geometry": geom,
             }
@@ -352,20 +400,30 @@ def build_surveillance_map(
             lat, lon = h.get("Latitude"), h.get("Longitude")
             if pd.isna(lat) or pd.isna(lon):
                 continue
+            lat_f, lon_f = float(lat), float(lon)
+            if vis["historical"]:
+                bounds_points.append([lat_f, lon_f])
             folium.CircleMarker(
-                location=[float(lat), float(lon)],
+                location=[lat_f, lon_f],
                 radius=6,
                 color="#a855f7",
                 weight=2,
                 fill=True,
                 fill_color="#c084fc",
                 fill_opacity=0.75,
-                tooltip=f"Historical Region {h.get('Region', '')} ({h.get('Source_File', 'Archive')})",
+                tooltip=f"Historical Region {h.get('Region', '')} ({h.get('Source_Scene', h.get('Source_File', 'Archive'))})",
             ).add_to(hist_group)
     hist_group.add_to(m)
 
     if bounds_points and center is None:
-        m.fit_bounds(bounds_points, padding=(25, 25))
+        lats = [p[0] for p in bounds_points]
+        lons = [p[1] for p in bounds_points]
+        min_lat, max_lat = min(lats), max(lats)
+        min_lon, max_lon = min(lons), max(lons)
+        if abs(max_lat - min_lat) < 0.01 and abs(max_lon - min_lon) < 0.01:
+            m.fit_bounds([[min_lat - 0.03, min_lon - 0.03], [max_lat + 0.03, max_lon + 0.03]], padding=(25, 25))
+        else:
+            m.fit_bounds([[min_lat, min_lon], [max_lat, max_lon]], padding=(25, 25))
 
     folium.LayerControl(collapsed=False).add_to(m)
     return m

@@ -23,12 +23,14 @@ def render_historical_reports(spills_res, ais_res, corr_res, spill_geojson) -> N
         if q.strip():
             mask = spills_df.astype(str).apply(lambda col: col.str.contains(q, case=False, na=False)).any(axis=1)
             view_df = spills_df[mask]
-        st.dataframe(view_df, use_container_width=True, hide_index=True)
+        st.dataframe(view_df, width="stretch", hide_index=True, alt="Filtered oil spill detection archive")
         st.download_button(
-            "⬇️ Download Filtered Spill Report (CSV)",
+            "Download Filtered Spill Report (CSV)",
+            icon=":material/download:",
             data=view_df.to_csv(index=False).encode("utf-8"),
             file_name="terrawatch_historical_spills.csv",
             mime="text/csv",
+            key="dl_hist_spills_csv",
         )
 
     st.divider()
@@ -41,7 +43,7 @@ def render_historical_reports(spills_res, ais_res, corr_res, spill_geojson) -> N
         )
     else:
         art_df = pd.DataFrame(artifacts)
-        st.dataframe(art_df.drop(columns=["Path"]), use_container_width=True, hide_index=True)
+        st.dataframe(art_df.drop(columns=["Path"]), width="stretch", hide_index=True, alt="Generated geospatial and image artifacts inventory")
 
     st.divider()
     st.markdown("### Exportable Project Datasets")
@@ -49,33 +51,39 @@ def render_historical_reports(spills_res, ais_res, corr_res, spill_geojson) -> N
     with c1:
         if not ais_res.df.empty:
             st.download_button(
-                "⬇️ Export Current AIS Table (CSV)",
+                "Export Current AIS Table (CSV)",
+                icon=":material/download:",
                 data=ais_res.df.to_csv(index=False).encode("utf-8"),
                 file_name="terrawatch_ais_records.csv",
                 mime="text/csv",
-                use_container_width=True,
+                width="stretch",
+                key="dl_hist_ais_csv",
             )
         else:
             st.caption("No AIS records loaded.")
     with c2:
         if not corr_res.data.empty:
             st.download_button(
-                "⬇️ Export AIS Correlations (CSV)",
+                "Export AIS Correlations (CSV)",
+                icon=":material/download:",
                 data=corr_res.data.to_csv(index=False).encode("utf-8"),
                 file_name="terrawatch_ais_correlations.csv",
                 mime="text/csv",
-                use_container_width=True,
+                width="stretch",
+                key="dl_hist_corr_csv",
             )
         else:
             st.caption("No correlation records available.")
     with c3:
         if spill_geojson and spill_geojson.get("features"):
             st.download_button(
-                "⬇️ Export Spill Polygons (GeoJSON)",
+                "Export Spill Polygons (GeoJSON)",
+                icon=":material/download:",
                 data=json.dumps(spill_geojson, indent=2).encode("utf-8"),
                 file_name="terrawatch_spill_polygons.geojson",
                 mime="application/geo+json",
-                use_container_width=True,
+                width="stretch",
+                key="dl_hist_geojson",
             )
         else:
             st.caption("No spill polygons saved.")

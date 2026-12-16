@@ -137,6 +137,53 @@ def search_sentinel1_acquisitions(
     return scenes, None, retrieval_time
 
 
+def get_fallback_sentinel_scenes(
+    bbox: Optional[List[float]] = None,
+    reference_time: str = "2026-12-08T12:00:00Z",
+) -> List[Dict]:
+    """
+    Build a clearly labeled sample Sentinel-1 IW GRD footprint when live CDSE
+    or Element84 STAC endpoints are unreachable or return zero scenes.
+    """
+    if bbox and len(bbox) == 4:
+        min_lon, min_lat, max_lon, max_lat = [float(x) for x in bbox]
+    else:
+        # Matches Gulf of Mexico (Project Test Region) in utils/config.py
+        min_lon, min_lat, max_lon, max_lat = -92.1512, 19.6374, -92.0073, 19.7453
+
+    retrieval_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    polygon_coords = [[
+        [min_lon, min_lat],
+        [max_lon, min_lat],
+        [max_lon, max_lat],
+        [min_lon, max_lat],
+        [min_lon, min_lat],
+    ]]
+    return [
+        {
+            "id": "S1A_IW_GRDH_1SDV_20261208T120000_SAMPLE_FALLBACK",
+            "platform": "SENTINEL-1A (Sample Fallback)",
+            "acquisition_time": reference_time,
+            "retrieval_time": retrieval_time,
+            "polarizations": "VV, VH",
+            "polarization_list": ["VV", "VH"],
+            "instrument_mode": "IW",
+            "product_type": "GRD",
+            "orbit_state": "DESCENDING",
+            "bbox": [min_lon, min_lat, max_lon, max_lat],
+            "geometry": {"type": "Polygon", "coordinates": polygon_coords},
+            "thumbnail_url": None,
+            "product_download_url": None,
+            "vv_href": None,
+            "vh_href": None,
+            "data_availability": "Sample Fallback Footprint (CDSE STAC unavailable or empty)",
+            "provider": "Sample Fallback",
+            "raw_assets": [],
+            "is_fallback": True,
+        }
+    ]
+
+
 def fetch_scene_thumbnail(thumbnail_url: str, timeout: int = 20) -> Tuple[Optional[bytes], Optional[str]]:
     """Fetch a public quicklook thumbnail image (PNG/JPEG) without credentials."""
     if not thumbnail_url:

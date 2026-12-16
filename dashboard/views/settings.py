@@ -4,7 +4,8 @@ import streamlit as st
 
 from services.sentinel_service import has_cdse_credentials
 from utils.config import DEFAULT_THRESHOLD, get_secret
-from utils.map_utils import BASEMAP_CONFIGS
+from utils.map_utils import BASEMAP_CONFIGS, resolve_basemap_name
+from utils.session_sync import sync_basemap_from, sync_threshold_from
 
 
 def render_settings() -> None:
@@ -13,24 +14,27 @@ def render_settings() -> None:
 
     c1, c2 = st.columns(2)
     with c1:
-        basemap = st.selectbox(
+        current_basemap = resolve_basemap_name(st.session_state.get("basemap"))
+        st.session_state["settings_basemap_select"] = current_basemap
+        st.selectbox(
             "Default Satellite / Map Basemap",
             list(BASEMAP_CONFIGS.keys()),
-            index=list(BASEMAP_CONFIGS.keys()).index(
-                st.session_state.get("basemap", "Satellite Imagery (Sentinel-2 Cloudless)")
-            ),
+            key="settings_basemap_select",
+            on_change=sync_basemap_from,
+            args=("settings_basemap_select",),
         )
-        st.session_state["basemap"] = basemap
 
     with c2:
-        thr = st.slider(
+        st.session_state["settings_threshold_slider"] = float(st.session_state.get("unet_threshold", DEFAULT_THRESHOLD))
+        st.slider(
             "Default U-Net Probability Threshold",
             min_value=0.30,
             max_value=0.95,
-            value=float(st.session_state.get("unet_threshold", DEFAULT_THRESHOLD)),
             step=0.05,
+            key="settings_threshold_slider",
+            on_change=sync_threshold_from,
+            args=("settings_threshold_slider",),
         )
-        st.session_state["unet_threshold"] = thr
 
     st.divider()
     st.markdown("### Free External Data Services & Credential Status")
@@ -65,7 +69,7 @@ def render_settings() -> None:
             "Configured": "Configured" if bw_ok else "Not configured (optional)",
         },
         {
-            "Service": "EOX Sentinel-2 Cloudless / NASA GIBS / OSM / CartoDB",
+            "Service": "EOX Sentinel-2 Cloudless / NASA GIBS / Esri Dark Gray / OSM",
             "Cost": "100% Free",
             "Registration": "Not required (open attribution)",
             "Configured": "Active",

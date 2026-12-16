@@ -13,7 +13,22 @@ from services.ais_service import (
     parse_uploaded_ais_csv,
 )
 from utils.config import PRESET_AOIS
-from utils.map_utils import build_surveillance_map
+from utils.map_utils import build_surveillance_map, resolve_basemap_name
+from utils.session_sync import sync_correlations_from_state
+
+
+def _load_context_sample_ais():
+    """Load simulated sample AIS anchored to the active spill/Sentinel-1 context."""
+    spills_df = st.session_state.get("live_spills_override")
+    if spills_df is None:
+        spills_df = st.session_state.get("spills_df")
+    spill_geojson = st.session_state.get("live_geojson_override") or st.session_state.get("spill_geojson")
+    scenes = st.session_state.get("sentinel_scenes", [])
+    return load_sample_ais(
+        spills_df=spills_df,
+        spill_geojson=spill_geojson,
+        satellite_scenes=scenes,
+    )
 
 
 def render_vessel_tracking(ais_res) -> None:
@@ -36,27 +51,41 @@ def render_vessel_tracking(ais_res) -> None:
     bbox = PRESET_AOIS.get(filter_aoi) if filter_aoi != "None (All Returned)" else None
 
     if source_mode.startswith("Digitraffic"):
-        if st.button("🚢 Connect & Fetch Live AIS (Digitraffic)", type="primary"):
+        if st.button("🚢 Connect & Fetch Live AIS (Digitraffic)", type="primary", key="vt_fetch_digitraffic_btn"):
             with st.spinner("Fetching live AIS positions from meri.digitraffic.fi..."):
                 new_ais = fetch_digitraffic_live_ais(bbox=bbox, max_vessels=max_vessels)
+            if new_ais.df.empty:
+                st.warning(
+                    f"{new_ais.message} — Falling back to simulated sample AIS anchored to active region."
+                )
+                new_ais = _load_context_sample_ais()
             st.session_state["ais_result"] = new_ais
+            sync_correlations_from_state()
             ais_res = new_ais
     elif source_mode.startswith("BarentsWatch"):
-        if st.button("🚢 Connect & Fetch Live AIS (BarentsWatch)", type="primary"):
+        if st.button("🚢 Connect & Fetch Live AIS (BarentsWatch)", type="primary", key="vt_fetch_bw_btn"):
             with st.spinner("Fetching live AIS from BarentsWatch..."):
                 new_ais = fetch_barentswatch_live_ais(bbox=bbox, max_vessels=max_vessels)
+            if new_ais.df.empty:
+                st.warning(
+                    f"{new_ais.message} — Falling back to simulated sample AIS anchored to active region."
+                )
+                new_ais = _load_context_sample_ais()
             st.session_state["ais_result"] = new_ais
+            sync_correlations_from_state()
             ais_res = new_ais
     elif source_mode.startswith("Upload"):
-        uploaded = st.file_uploader("Upload AIS CSV (MMSI, Latitude, Longitude, Timestamp, Speed_knots, Course_degrees)", type=["csv"])
+        uploaded = st.file_uploader("Upload AIS CSV (MMSI, Latitude, Longitude, Timestamp, Speed_knots, Course_degrees)", type=["csv"], key="vt_csv_uploader")
         if uploaded is not None:
             new_ais = parse_uploaded_ais_csv(uploaded.getvalue(), uploaded.name)
             st.session_state["ais_result"] = new_ais
+            sync_correlations_from_state()
             ais_res = new_ais
     else:
-        if st.button("Load Simulated Sample AIS"):
-            new_ais = load_sample_ais()
+        if st.button("Load Simulated Sample AIS", key="vt_load_sample_btn"):
+            new_ais = _load_context_sample_ais()
             st.session_state["ais_result"] = new_ais
+            sync_correlations_from_state()
             ais_res = new_ais
 
     # Status cards
@@ -102,15 +131,22 @@ def render_vessel_tracking(ais_res) -> None:
         filtered_df = df[mask]
 
     st.markdown("### Interactive Vessel Map")
+    active_basemap = resolve_basemap_name(st.session_state.get("basemap"))
     v_map = build_surveillance_map(
         vessels_df=filtered_df,
-        default_basemap=st.session_state.get("basemap", "Satellite Imagery (Sentinel-2 Cloudless)"),
+        default_basemap=active_basemap,
         layer_visibility={"spills": False, "vessels": True, "polygons": False, "high_risk": False, "footprints": False},
     )
-    st_folium(v_map, width=None, height=480, returned_objects=[])
+    st_folium(
+        v_map,
+        width=None,
+        height=480,
+        returned_objects=[],
+        key=f"vessel_map_{active_basemap}_{len(filtered_df)}",
+    )
 
     st.markdown("### Vessel Telemetry Table")
-    st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+    st.dataframe(filtered_df, width="stretch", hide_index=True, alt="AIS vessel telemetry table")
 
     # Track visualization if multiple timestamps per MMSI exist
     if "MMSI" in filtered_df.columns and "Timestamp" in filtered_df.columns:
@@ -121,4 +157,4 @@ def render_vessel_tracking(ais_res) -> None:
             sel_mmsi = st.selectbox("Select Vessel MMSI with Multiple Track Points", multi_mmsis)
             track = filtered_df[filtered_df["MMSI"] == sel_mmsi].sort_values("Timestamp")
             fig = px.line(track, x="Longitude", y="Latitude", hover_data=["Timestamp", "Speed_knots"], title=f"Track for MMSI {sel_mmsi}", markers=True)
-            st.plotly_chart(style_plotly_figure(fig), use_container_width=True)
+            st.plotly_chart(style_plotly_figure(fig), width="stretch", alt=f"Historical trajectory for MMSI {sel_mmsi}")
